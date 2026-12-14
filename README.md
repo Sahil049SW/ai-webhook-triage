@@ -151,12 +151,45 @@ Set these in `.env` (Gemini shown; OpenAI and Ollama are in `.env.example`) and 
 MOCK_MODE=false
 LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
 LLM_API_KEY=your-key
-LLM_MODEL=gemini-2.5-flash
+LLM_MODEL=gemini-3.5-flash-lite
 ```
 
-Model ids get retired. If yours has been, check the provider's model list and update `LLM_MODEL`.
+Model ids get retired. To see which ones your key can use, run:
 
-Send a new event, for example example 3 with a new `idempotency_key`. The response has the same shape, with `"classifier": "llm"`, and the summary and action are written by the model. If you see `"fallback"` instead, the server log gives the reason, such as a bad key or the wrong model name.
+```bash
+curl -s -H "x-goog-api-key: $LLM_API_KEY" 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000' | grep '"name"'
+```
+
+Pick a fast model. A slow one can exceed `LLM_TIMEOUT_SECONDS`, and the event then goes to the rules.
+
+Send example 3's event again with a new `idempotency_key`:
+
+```bash
+curl -s -X POST localhost:8000/webhook \
+  -H 'X-Webhook-Secret: change-me' -H 'Content-Type: application/json' \
+  -d '{"idempotency_key": "dd-alert-77813", "source": "datadog", "event_type": "monitor.triggered",
+       "payload": {"title": "api-gateway p99 latency > 2s, 503 errors rising", "env": "prod"}}'
+```
+
+Real response from `gemini-3.5-flash-lite`, returned in 1.4 seconds:
+
+```json
+{
+  "event_id": 3,
+  "duplicate": false,
+  "status": "processed",
+  "classifier": "llm",
+  "alert_status": "skipped",
+  "triage": {
+    "category": "incident",
+    "priority": "critical",
+    "summary": "The API gateway in production is experiencing high p99 latency exceeding 2 seconds alongside rising 503 errors.",
+    "suggested_action": "Investigate API gateway health, check downstream service dependencies, and review recent deployments for regressions."
+  }
+}
+```
+
+Compare it with example 3. The rules said `high`, but the model weighed the production 503s and chose `critical`, and its summary and action are specific to this alert. If you see `"fallback"` instead, the server log gives the reason, such as a bad key, an unknown model name or a timeout.
 
 ### 5. Read the audit trail
 
