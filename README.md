@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/Sahil049SW/ai-webhook-triage/actions/workflows/ci.yml/badge.svg)](https://github.com/Sahil049SW/ai-webhook-triage/actions/workflows/ci.yml)
 
+**▶ [Watch the 2-minute demo](https://youtu.be/9Ybl2W1Zg9w):** a clean start, `202` with background LLM triage, a duplicate delivery ignored, a signed GitHub webhook and a forged one rejected, recovery from `SIGKILL` mid-triage, and the audit trail.
+
 A small FastAPI service that receives webhooks from tools like Stripe, GitHub or Datadog, deduplicates every delivery by `idempotency_key` and triages each event once. It has an LLM label each event with a category, priority, summary and next action, records everything in SQLite and posts an alert to Slack or Discord.
 
 `POST /webhook` answers `202 Accepted` in milliseconds and triage happens in a background worker, so a slow LLM never makes the sender time out. If the LLM is slow, down or returns something unusable, the event is still triaged by deterministic rules. The result says which path was used.
