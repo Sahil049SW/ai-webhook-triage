@@ -389,7 +389,7 @@ All settings are environment variables. See `.env.example`.
 .venv/bin/pytest
 ```
 
-60 tests make no network calls. They run the real background worker and poll `GET /events/{id}` the way a client would. The LLM tests replace only the network layer of the HTTP client, so request building, error handling and parsing all run for real. They cover:
+64 tests make no network calls. They run the real background worker and poll `GET /events/{id}` the way a client would. The LLM tests replace only the network layer of the HTTP client, so request building, error handling and parsing all run for real. They cover:
 
 - the `202` then poll flow, duplicates (while queued and after processing), and wrong or missing secrets
 - worker retries, giving up after 3 attempts, and a resend requeuing a failed event

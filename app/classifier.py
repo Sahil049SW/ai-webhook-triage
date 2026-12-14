@@ -71,8 +71,8 @@ def _headline(event: WebhookEvent) -> str:
     """First useful text in the payload: top level first, then one level down
     (GitHub puts it in pull_request.title, head_commit.message, workflow_run.display_title...)."""
     containers = [event.payload] + [v for v in event.payload.values() if isinstance(v, dict)]
-    for key in HEADLINE_KEYS:
-        for container in containers:
+    for container in containers:  # top level wins over nested, whatever the key
+        for key in HEADLINE_KEYS:
             value = container.get(key)
             if isinstance(value, str) and value.strip():
                 return value.strip()[:200]

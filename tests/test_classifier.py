@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from app.classifier import _parse_triage, classify
+from app.classifier import _parse_triage, classify, rule_based_classify
 from app.config import Settings
 from app.schemas import WebhookEvent
 from tests.helpers import VALID_TRIAGE_JSON, make_event
@@ -78,3 +78,14 @@ def test_parse_triage_tolerates_wrapping(content):
 def test_parse_triage_rejects_reply_without_json():
     with pytest.raises(ValueError):
         _parse_triage("I can't help with that.")
+
+
+@pytest.mark.parametrize("payload, expected", [
+    ({"title": "Top-level title", "error": {"message": "nested message"}}, "Top-level title"),
+    ({"pull_request": {"title": "Nested title"}}, "Nested title"),
+    ({"message": "Top-level message", "head_commit": {"message": "nested"}}, "Top-level message"),
+    ({"head_commit": {"message": "Fix retry"}, "workflow_run": {"display_title": "Bump client"}}, "Fix retry"),
+], ids=["top-level-beats-nested", "nested-title", "top-level-message", "first-nested-container"])
+def test_summary_headline_prefers_top_level_text(payload, expected):
+    event = WebhookEvent(**make_event(payload=payload))
+    assert rule_based_classify(event).summary.endswith(f": {expected}")
