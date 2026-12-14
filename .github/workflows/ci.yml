@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build image
+        run: docker build -t ai-webhook-triage:ci .
+      - name: Start it and check /health
+        run: |
+          docker run -d --name triage -e WEBHOOK_SECRET=ci-secret -p 8000:8000 ai-webhook-triage:ci
+          for i in $(seq 30); do
+            if curl -sf localhost:8000/health; then echo; exit 0; fi
+            sleep 1
+          done
+          docker logs triage
+          exit 1
