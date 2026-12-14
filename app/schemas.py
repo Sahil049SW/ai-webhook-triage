@@ -21,6 +21,28 @@ class Triage(BaseModel):
     suggested_action: str = Field(min_length=1, max_length=500)
 
 
+class EventRecord(BaseModel):
+    id: int
+    idempotency_key: str
+    source: str
+    event_type: str
+    status: str
+    classifier: ClassifierUsed | None
+    alert_status: str | None
+    triage: Triage | None
+    error: str | None
+    received_at: str
+    processed_at: str | None
+    payload: dict[str, Any]
+
+
+class EventPage(BaseModel):
+    items: list[EventRecord]
+    total: int
+    limit: int
+    offset: int
+
+
 class WebhookResponse(BaseModel):
     event_id: int
     duplicate: bool

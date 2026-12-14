@@ -14,6 +14,7 @@ def _bool(value: str) -> bool:
 @dataclass(frozen=True)
 class Settings:
     webhook_secret: str
+    events_read_key: str
     mock_mode: bool
     llm_base_url: str
     llm_api_key: str
@@ -27,11 +28,12 @@ def get_settings() -> Settings:
     # Read on every call so tests (and restarts) pick up env changes.
     return Settings(
         webhook_secret=os.getenv("WEBHOOK_SECRET", ""),
+        events_read_key=os.getenv("EVENTS_READ_KEY", ""),
         mock_mode=_bool(os.getenv("MOCK_MODE", "true")),
-        llm_base_url=os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/"),
+        llm_base_url=os.getenv("LLM_BASE_URL", "").rstrip("/"),
         llm_api_key=os.getenv("LLM_API_KEY", ""),
-        llm_model=os.getenv("LLM_MODEL", "gpt-4o-mini"),
-        llm_timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "10")),
+        llm_model=os.getenv("LLM_MODEL", ""),
+        llm_timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "5")),
         alert_webhook_url=os.getenv("ALERT_WEBHOOK_URL", ""),
         database_path=os.getenv("DATABASE_PATH", "data/triage.db"),
     )

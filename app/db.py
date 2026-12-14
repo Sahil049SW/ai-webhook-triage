@@ -7,7 +7,7 @@ from app.schemas import Triage, WebhookEvent
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    id               INTEGER PRIMARY KEY,   -- no AUTOINCREMENT: duplicates do not burn ids
     idempotency_key  TEXT NOT NULL UNIQUE,
     source           TEXT NOT NULL,
     event_type       TEXT NOT NULL,
@@ -99,3 +99,19 @@ def mark_failed(path: str, event_id: int, error: str) -> None:
 def get_event(path: str, event_id: int) -> sqlite3.Row | None:
     with closing(connect(path)) as conn:
         return conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+
+
+def ping(path: str) -> None:
+    """Raise sqlite3.Error if the events table can't be read."""
+    with closing(connect(path)) as conn:
+        conn.execute("SELECT 1 FROM events LIMIT 1").fetchall()
+
+
+def list_events(path: str, limit: int, offset: int) -> tuple[list[sqlite3.Row], int]:
+    """Newest first. Returns (rows, total_count)."""
+    with closing(connect(path)) as conn:
+        total = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        rows = conn.execute(
+            "SELECT * FROM events ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset)
+        ).fetchall()
+        return rows, total

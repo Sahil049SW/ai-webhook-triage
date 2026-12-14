@@ -10,6 +10,7 @@ from app.schemas import ClassifierUsed, Triage, WebhookEvent
 log = logging.getLogger(__name__)
 
 MAX_PROMPT_CHARS = 4000
+JSON_MODE_REJECTED = {400, 422}  # status codes that mean "bad request", not auth/rate/server
 
 # Checked in order; the first rule with a matching keyword wins.
 RULES = [
@@ -89,15 +90,12 @@ def rule_based_classify(event: WebhookEvent) -> Triage:
     return Triage(category=category, priority=priority, summary=summary, suggested_action=action)
 
 
-def _post_chat(settings: Settings, messages: list[dict]) -> str:
+def _post_chat(settings: Settings, messages: list[dict], json_mode: bool = True) -> str:
     """Call an OpenAI-compatible /chat/completions endpoint (OpenAI, Gemini, Ollama...)."""
     headers = {"Authorization": f"Bearer {settings.llm_api_key}"} if settings.llm_api_key else {}
-    body = {
-        "model": settings.llm_model,
-        "messages": messages,
-        "temperature": 0,
-        "response_format": {"type": "json_object"},
-    }
+    body = {"model": settings.llm_model, "messages": messages, "temperature": 0}
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
     with httpx.Client(timeout=settings.llm_timeout_seconds) as client:
         resp = client.post(f"{settings.llm_base_url}/chat/completions", json=body, headers=headers)
         resp.raise_for_status()
@@ -105,10 +103,11 @@ def _post_chat(settings: Settings, messages: list[dict]) -> str:
 
 
 def _parse_triage(content: str) -> Triage:
-    content = content.strip()
-    if content.startswith("```"):  # some models wrap JSON in a code fence anyway
-        content = content.strip("`").removeprefix("json").strip()
-    return Triage.model_validate_json(content)
+    """Parse the triage JSON, tolerating code fences or prose around the object."""
+    start, end = content.find("{"), content.rfind("}")
+    if start == -1 or end < start:
+        raise ValueError("no JSON object in LLM reply")
+    return Triage.model_validate_json(content[start:end + 1])
 
 
 def llm_classify(event: WebhookEvent, settings: Settings) -> Triage:
@@ -117,7 +116,16 @@ def llm_classify(event: WebhookEvent, settings: Settings) -> Triage:
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": event_json},
     ]
-    return _parse_triage(_post_chat(settings, messages))
+    try:
+        content = _post_chat(settings, messages, json_mode=True)
+    except httpx.HTTPStatusError as exc:
+        # Some OpenAI-compatible providers reject response_format; ask once more without it.
+        if exc.response.status_code not in JSON_MODE_REJECTED:
+            raise
+        log.info("Provider rejected response_format (HTTP %s); retrying without it",
+                 exc.response.status_code)
+        content = _post_chat(settings, messages, json_mode=False)
+    return _parse_triage(content)
 
 
 def classify(event: WebhookEvent, settings: Settings) -> tuple[Triage, ClassifierUsed]:

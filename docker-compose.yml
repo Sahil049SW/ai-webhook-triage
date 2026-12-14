@@ -1,0 +1,14 @@
+services:
+  triage:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_PATH: /app/data/triage.db  # inside the volume, whatever .env says
+    ports:
+      - "8000:8000"
+    volumes:
+      - triage-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  triage-data:

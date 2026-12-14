@@ -1,4 +1,4 @@
-import sqlite3
+import json
 
 import httpx
 import pytest
@@ -7,44 +7,7 @@ from fastapi.testclient import TestClient
 import app.classifier
 import app.main
 from app.main import app as fastapi_app
-
-SECRET = "test-secret"
-HEADERS = {"X-Webhook-Secret": SECRET}
-
-
-def make_event(key="evt-1", **overrides):
-    event = {
-        "idempotency_key": key,
-        "source": "stripe",
-        "event_type": "invoice.payment_failed",
-        "payload": {"customer": "cus_123", "amount": 4900, "message": "Card declined for invoice INV-42"},
-    }
-    event.update(overrides)
-    return event
-
-
-@pytest.fixture
-def db_path(tmp_path):
-    return str(tmp_path / "test.db")
-
-
-@pytest.fixture
-def client(monkeypatch, db_path):
-    monkeypatch.setenv("WEBHOOK_SECRET", SECRET)
-    monkeypatch.setenv("MOCK_MODE", "true")
-    monkeypatch.setenv("DATABASE_PATH", db_path)
-    monkeypatch.setenv("ALERT_WEBHOOK_URL", "")
-    with TestClient(fastapi_app) as c:  # context manager runs the lifespan (DB init)
-        yield c
-
-
-def rows(db_path):
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    try:
-        return conn.execute("SELECT * FROM events").fetchall()
-    finally:
-        conn.close()
+from tests.helpers import HEADERS, VALID_TRIAGE_JSON, make_event, rows
 
 
 def test_valid_event_is_triaged_and_logged(client, db_path):
@@ -105,8 +68,8 @@ def _raise_timeout(*args, **kwargs):
     "fake_post_chat",
     [
         _raise_timeout,
-        lambda *a: '{"category": "nonsense", "priority": "high", "summary": "x", "suggested_action": "y"}',
-        lambda *a: "not json at all",
+        lambda *a, **k: '{"category": "nonsense", "priority": "high", "summary": "x", "suggested_action": "y"}',
+        lambda *a, **k: "not json at all",
     ],
     ids=["timeout", "invalid-category", "not-json"],
 )
@@ -127,7 +90,7 @@ def test_llm_response_is_used_when_valid(client, monkeypatch):
     monkeypatch.setenv("MOCK_MODE", "false")
     llm_reply = ('```json\n{"category": "incident", "priority": "critical", '
                  '"summary": "Billing service is down", "suggested_action": "Page on-call"}\n```')
-    monkeypatch.setattr(app.classifier, "_post_chat", lambda *a: llm_reply)
+    monkeypatch.setattr(app.classifier, "_post_chat", lambda *a, **k: llm_reply)
 
     body = client.post("/webhook", json=make_event(), headers=HEADERS).json()
 
@@ -160,29 +123,20 @@ def test_failed_event_is_reprocessed_on_retry(client, db_path, monkeypatch):
     assert row["status"] == "processed" and row["error"] is None
 
 
-def test_llm_http_request_shape(client, monkeypatch):
+def test_llm_http_request_shape(client, monkeypatch, fake_llm):
     """Goes through the real _post_chat/httpx code; only the network is faked."""
     monkeypatch.setenv("MOCK_MODE", "false")
-    monkeypatch.setenv("LLM_BASE_URL", "https://llm.example/v1/")
-    monkeypatch.setenv("LLM_API_KEY", "sk-test")
-    monkeypatch.setenv("LLM_MODEL", "test-model")
-    seen = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen["url"] = str(request.url)
-        seen["auth"] = request.headers.get("authorization")
-        seen["body"] = request.read().decode()
-        content = ('{"category": "payment", "priority": "high", "summary": "Card declined", '
-                   '"suggested_action": "Email the customer"}')
-        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
-
-    real_client = httpx.Client
-    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setenv("LLM_BASE_URL", "https://llm.example/v1/")  # trailing slash is stripped
+    seen = fake_llm(lambda req: httpx.Response(
+        200, json={"choices": [{"message": {"content": VALID_TRIAGE_JSON}}]}))
 
     body = client.post("/webhook", json=make_event(), headers=HEADERS).json()
 
     assert body["classifier"] == "llm"
     assert body["triage"]["suggested_action"] == "Email the customer"
-    assert seen["url"] == "https://llm.example/v1/chat/completions"
-    assert seen["auth"] == "Bearer sk-test"
-    assert '"model":"test-model"' in seen["body"].replace(" ", "")
+    [request] = seen
+    sent = json.loads(request.content)
+    assert str(request.url) == "https://llm.example/v1/chat/completions"
+    assert request.headers["authorization"] == "Bearer sk-test"
+    assert sent["model"] == "test-model"
+    assert sent["response_format"] == {"type": "json_object"}
