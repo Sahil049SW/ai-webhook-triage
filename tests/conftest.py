@@ -3,7 +3,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app as fastapi_app
-from tests.helpers import SECRET
+from tests.helpers import GITHUB_SECRET, SECRET
 
 
 @pytest.fixture
@@ -17,6 +17,7 @@ def app_env(monkeypatch, db_path):
     env = {
         "WEBHOOK_SECRET": SECRET,
         "EVENTS_READ_KEY": "",
+        "GITHUB_WEBHOOK_SECRET": GITHUB_SECRET,
         "MOCK_MODE": "true",
         "DATABASE_PATH": db_path,
         "ALERT_WEBHOOK_URL": "",

@@ -6,22 +6,8 @@ import pytest
 
 import app.classifier
 import app.worker
-from tests.helpers import HEADERS, VALID_TRIAGE_JSON, make_event, post_and_wait, rows, wait_for
-
-
-def count_classify_calls(monkeypatch, before=None):
-    """Wrap the worker's classify; optionally run `before(call_number)` first. Returns the call list."""
-    calls = []
-    real_classify = app.worker.classify
-
-    def wrapper(*args):
-        calls.append(1)
-        if before:
-            before(len(calls))
-        return real_classify(*args)
-
-    monkeypatch.setattr(app.worker, "classify", wrapper)
-    return calls
+from tests.helpers import (HEADERS, VALID_TRIAGE_JSON, count_classify_calls, make_event,
+                           post_and_wait, rows, wait_for)
 
 
 def test_new_event_returns_202_then_is_triaged(client, db_path):

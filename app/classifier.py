@@ -64,11 +64,18 @@ def _tokens(event: WebhookEvent) -> set[str]:
     return set(re.findall(r"[a-z0-9]+", text))
 
 
+HEADLINE_KEYS = ("message", "title", "display_title", "description", "error")
+
+
 def _headline(event: WebhookEvent) -> str:
-    for key in ("message", "title", "description", "error"):
-        value = event.payload.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()[:200]
+    """First useful text in the payload: top level first, then one level down
+    (GitHub puts it in pull_request.title, head_commit.message, workflow_run.display_title...)."""
+    containers = [event.payload] + [v for v in event.payload.values() if isinstance(v, dict)]
+    for key in HEADLINE_KEYS:
+        for container in containers:
+            value = container.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:200]
     return ""
 
 

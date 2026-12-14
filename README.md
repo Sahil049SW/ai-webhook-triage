@@ -4,7 +4,7 @@ A small FastAPI service that receives webhooks from tools like Stripe, GitHub or
 
 `POST /webhook` answers `202 Accepted` in milliseconds and triage happens in a background worker, so a slow LLM never makes the sender time out. If the LLM is slow, down or returns something unusable, the event is still triaged by deterministic rules. The result says which path was used.
 
-**Input format.** `POST /webhook` takes one JSON envelope, `{idempotency_key, source, event_type, payload}`, and needs an `X-Webhook-Secret` header. Stripe and GitHub can't send either, so put a small relay in front of this service: your own forwarding code or an automation step (n8n, Zapier, Make). The relay puts the provider's event id in `idempotency_key` and its body in `payload`. Native Stripe and GitHub adapters are listed under [Known limits](#known-limits).
+**Input formats.** GitHub can call `POST /webhook/github` directly: it verifies GitHub's `X-Hub-Signature-256` signature, so [no relay is needed](#7-receive-a-github-webhook). Everything else goes to `POST /webhook`, which takes one JSON envelope, `{idempotency_key, source, event_type, payload}`, and needs an `X-Webhook-Secret` header. Stripe can't send either, so put a small relay in front of this service: your own forwarding code or an automation step (n8n, Zapier, Make). The relay puts the provider's event id in `idempotency_key` and its body in `payload`.
 
 ## The problem
 
@@ -47,6 +47,8 @@ flowchart TD
     ALERT --> DONE[("SQLite<br/>triage, alert_status, status=processed")]
     C["Client / dashboard"] -->|"GET /events/{id}"| DONE
 ```
+
+`POST /webhook/github` joins the same flow at the top. It checks `X-Hub-Signature-256` instead of `X-Webhook-Secret` and reshapes the GitHub payload first.
 
 The worker is one thread inside the API process, not a separate service. It's woken as soon as an event is stored, and checks for leftover work every 2 seconds. On startup, events still marked `processing` were interrupted by a crash or kill, so they go back to `received` and are processed again.
 
@@ -252,7 +254,67 @@ INFO app.worker: Event 5 processed: deployment/high via llm, alert skipped
 
 `GET /events/5` then shows `"status": "processed"` with `"attempts": 2`. The interrupted attempt is counted.
 
-### 7. Wrong secret
+### 7. Receive a GitHub webhook
+
+`POST /webhook/github` takes GitHub's own request format. It verifies the `X-Hub-Signature-256` signature (HMAC-SHA256 of the raw body), uses `X-GitHub-Delivery` as the `idempotency_key` and `X-GitHub-Event` as the `event_type`, and queues the event like any other. Set `GITHUB_WEBHOOK_SECRET` in `.env` first; without it this endpoint returns `404`.
+
+Sign and send a delivery the way GitHub does:
+
+```bash
+export GITHUB_WEBHOOK_SECRET=the-secret-from-your-env-file
+
+cat > payload.json <<'EOF'
+{"action": "completed",
+ "workflow_run": {"name": "CI", "display_title": "Bump API client to v2.4", "head_branch": "main", "conclusion": "failure"},
+ "repository": {"full_name": "acme/api"},
+ "sender": {"login": "octocat"}}
+EOF
+
+SIG="sha256=$(openssl dgst -sha256 -hmac "$GITHUB_WEBHOOK_SECRET" payload.json | awk '{print $NF}')"
+
+curl -s -X POST localhost:8000/webhook/github \
+  -H "X-Hub-Signature-256: $SIG" -H 'X-GitHub-Event: workflow_run' \
+  -H 'X-GitHub-Delivery: 5c1b7e2a-0d4f-4d6e-9a1f-3b8e2c7d9a10' \
+  -H 'Content-Type: application/json' --data-binary @payload.json
+```
+
+The signature covers the exact bytes sent, so use `--data-binary` (plain `-d @file` strips newlines and the signature would no longer match). The response is `202`:
+
+```json
+{"event_id": 6, "duplicate": false, "status": "received", "status_url": "/events/6", "classifier": null, "alert_status": null, "triage": null}
+```
+
+Run the same `curl` again and you get `200` with `"duplicate": true`. Change one byte of the body, or send a wrong signature, and you get `401` with nothing stored.
+
+`GET /events/6` shows the result (real output from `gemini-3.5-flash-lite`, trimmed):
+
+```json
+{
+  "id": 6,
+  "idempotency_key": "5c1b7e2a-0d4f-4d6e-9a1f-3b8e2c7d9a10",
+  "source": "github:acme/api",
+  "event_type": "workflow_run",
+  "status": "processed",
+  "classifier": "llm",
+  "triage": {
+    "category": "deployment",
+    "priority": "high",
+    "summary": "The CI workflow run for the main branch failed during the API client update.",
+    "suggested_action": "Check the GitHub Actions logs to identify the cause of the CI failure and revert or fix the commit."
+  },
+  "payload": {
+    "action": "completed",
+    "workflow_run": {"name": "CI", "display_title": "Bump API client to v2.4", "head_branch": "main", "conclusion": "failure"},
+    "sender": "octocat"
+  }
+}
+```
+
+**Connecting a real repository:** Settings > Webhooks > Add webhook. Set the payload URL to `https://your-host/webhook/github`, the content type to `application/json` (the form-encoded option gets `415`), and the secret to your `GITHUB_WEBHOOK_SECRET`, then pick the events you want. GitHub needs a public URL, so use a tunnel for local testing. The `ping` GitHub sends when you save gets `200` and isn't stored.
+
+**What's stored:** the payload is a reduced copy of GitHub's. Real GitHub payloads are mostly API URL boilerplate (a repository object alone is several KB), which would push the useful parts out of the LLM prompt and mislead the keyword rules (`subscription_url` contains the payment keyword "subscription"). So URLs, node ids and emails are dropped, users and repositories are reduced to their names, and long lists and strings are cut. The repository name goes into `source`. The original body isn't kept.
+
+### 8. Wrong secret
 
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:8000/webhook \
@@ -265,6 +327,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:8000/webhook \
 | Endpoint | Auth | Purpose |
 |---|---|---|
 | `POST /webhook` | `X-Webhook-Secret` | Store and queue one event: `202` when new, `200` for a duplicate |
+| `POST /webhook/github` | `X-Hub-Signature-256` | GitHub's own webhook format. `202` when new, `200` for a duplicate or a `ping`, `401` for a bad signature, `404` if `GITHUB_WEBHOOK_SECRET` is unset |
 | `GET /events/{id}` | `X-Webhook-Secret` or `X-Read-Key` | One event's status and triage (poll this after a `202`); `404` if unknown |
 | `GET /events?limit=20&offset=0` | `X-Webhook-Secret` or `X-Read-Key` | Recent events, newest first (`limit` 1–100) |
 | `GET /health` | none | `200 {"status": "ok"}` if SQLite is readable and the worker is running, otherwise `503` |
@@ -299,6 +362,7 @@ All settings are environment variables. See `.env.example`.
 |---|---|---|
 | `WEBHOOK_SECRET` | (none) | Required. The server will not start without it. |
 | `EVENTS_READ_KEY` | empty | Optional read-only key for `GET /events`. |
+| `GITHUB_WEBHOOK_SECRET` | empty | The secret set on the GitHub webhook. Empty disables `POST /webhook/github`. |
 | `MOCK_MODE` | `true` | `true`: rule-based triage, alerts only logged. `false`: LLM and real alerts. |
 | `LLM_BASE_URL` | empty | Any OpenAI-compatible API, including Gemini, OpenAI and Ollama. Required when `MOCK_MODE=false`. |
 | `LLM_API_KEY` | empty | Sent as `Authorization: Bearer ...` when set. |
@@ -323,19 +387,21 @@ All settings are environment variables. See `.env.example`.
 .venv/bin/pytest
 ```
 
-41 tests make no network calls. They run the real background worker and poll `GET /events/{id}` the way a client would. The LLM tests replace only the network layer of the HTTP client, so request building, error handling and parsing all run for real. They cover:
+60 tests make no network calls. They run the real background worker and poll `GET /events/{id}` the way a client would. The LLM tests replace only the network layer of the HTTP client, so request building, error handling and parsing all run for real. They cover:
 
 - the `202` then poll flow, duplicates (while queued and after processing), and wrong or missing secrets
 - worker retries, giving up after 3 attempts, and a resend requeuing a failed event
 - restart recovery of `received` and `processing` events, and upgrading a Phase 2 database in place
 - LLM fallback on timeouts, HTTP errors and invalid output, and the `response_format` retry
+- GitHub signatures (valid, wrong, missing, body changed after signing, non-ASCII header, secret unset), duplicate deliveries, `ping`, bad content types, and payload shrinking
 - `/health` (including a stopped worker), and `/events` paging, lookup and auth
 
 ## Known limits
 
 - **One event at a time.** A single worker thread processes events in order, about 40 a minute at Gemini's ~1.4s per call. That's fine for alert-level traffic. For more, run several worker threads, each claiming rows atomically.
 - **Alerts are at-least-once.** If the process dies after the Slack/Discord alert is sent but before the result is saved, recovery triages the event again and alerts again. Exactly-once would need the alert itself recorded before sending.
-- **There are no native provider adapters yet.** Authentication is a shared-secret header, and input must use the envelope above. A Stripe or GitHub adapter would verify `Stripe-Signature` or `X-Hub-Signature-256` and map the provider's event or delivery id to `idempotency_key`.
+- **Only GitHub has a native adapter.** Everything else uses the shared-secret header and the envelope above. A Stripe adapter would verify `Stripe-Signature` (including its timestamp check) and map the event id to `idempotency_key`.
+- **The GitHub adapter is tested with signed requests built to GitHub's documented format, not yet against GitHub itself.** It keeps a reduced copy of each payload, not the original body.
 - **SQLite means a single instance.** The worker assumes it's the only one; at startup it requeues every `processing` row. Don't run uvicorn with `--workers` above 1: each process would start its own worker and requeue the others' in-flight events. Running more than one replica needs Postgres and per-worker leases.
 - **There's no request size limit.** Put a reverse proxy in front with a body size limit before exposing it publicly.
 
@@ -345,6 +411,7 @@ All settings are environment variables. See `.env.example`.
 app/
   main.py        routes, auth, worker start/stop
   worker.py      background triage worker (SQLite-backed queue)
+  github.py      GitHub signature check and payload shrinking
   classifier.py  rule-based classifier, LLM client, fallback logic
   notifier.py    Slack / Discord alerts
   db.py          SQLite schema and queries

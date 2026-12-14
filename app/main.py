@@ -5,9 +5,11 @@ import sqlite3
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
-from app import db
+from app import db, github
 from app.config import Settings, get_settings
 from app.schemas import EventPage, EventRecord, Triage, WebhookEvent, WebhookResponse
 from app.worker import Worker
@@ -106,6 +108,26 @@ def get_event(event_id: int, settings: Settings = Depends(get_settings)) -> Even
     return _record(row)
 
 
+def _enqueue(event: WebhookEvent, request: Request, response: Response, settings: Settings) -> WebhookResponse:
+    """Store the event and wake the worker. Shared by every webhook endpoint."""
+    path = settings.database_path
+    event_id, is_new = db.insert_if_new(path, event)
+
+    # New events, and resends of failed ones, are queued for the worker.
+    if is_new or db.reclaim_failed(path, event_id):
+        request.app.state.worker.wake()
+        log.info("Event %s queued (source=%s, idempotency_key=%s)", event_id, event.source, event.idempotency_key)
+        return WebhookResponse(event_id=event_id, duplicate=False, status="received",
+                               status_url=f"/events/{event_id}")
+
+    row = db.get_event(path, event_id)
+    log.info("Duplicate idempotency_key=%s (event %s); not reprocessed", event.idempotency_key, event_id)
+    response.status_code = 200
+    return WebhookResponse(event_id=event_id, duplicate=True, status=row["status"],
+                           status_url=f"/events/{event_id}", classifier=row["classifier"],
+                           alert_status=row["alert_status"], triage=_row_triage(row))
+
+
 @app.post(
     "/webhook",
     status_code=202,
@@ -119,19 +141,44 @@ def receive_webhook(
     response: Response,
     settings: Settings = Depends(get_settings),
 ) -> WebhookResponse:
-    path = settings.database_path
-    event_id, is_new = db.insert_if_new(path, event)
+    return _enqueue(event, request, response, settings)
 
-    # New events, and resends of failed ones, are queued for the worker.
-    if is_new or db.reclaim_failed(path, event_id):
-        request.app.state.worker.wake()
-        log.info("Event %s queued (idempotency_key=%s)", event_id, event.idempotency_key)
-        return WebhookResponse(event_id=event_id, duplicate=False, status="received",
-                               status_url=f"/events/{event_id}")
 
-    row = db.get_event(path, event_id)
-    log.info("Duplicate idempotency_key=%s (event %s); not reprocessed", event.idempotency_key, event_id)
-    response.status_code = 200
-    return WebhookResponse(event_id=event_id, duplicate=True, status=row["status"],
-                           status_url=f"/events/{event_id}", classifier=row["classifier"],
-                           alert_status=row["alert_status"], triage=_row_triage(row))
+@app.post(
+    "/webhook/github",
+    status_code=202,
+    response_model=WebhookResponse,
+    responses={200: {"description": "Duplicate delivery, or a ping: nothing queued"}},
+)
+async def receive_github(
+    request: Request,
+    response: Response,
+    x_hub_signature_256: str | None = Header(default=None),
+    x_github_delivery: str | None = Header(default=None),
+    x_github_event: str | None = Header(default=None),
+    settings: Settings = Depends(get_settings),
+):
+    if not settings.github_webhook_secret:
+        raise HTTPException(status_code=404, detail="GitHub endpoint disabled: GITHUB_WEBHOOK_SECRET is not set")
+
+    raw = await request.body()  # the signature covers these exact bytes, so verify before parsing
+    if not github.signature_valid(settings.github_webhook_secret, raw, x_hub_signature_256):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-Hub-Signature-256")
+
+    if x_github_event == "ping":  # sent when the webhook is created; not worth an audit-trail row
+        return JSONResponse(status_code=200, content={"status": "pong"})
+    if not x_github_delivery or not x_github_event:
+        raise HTTPException(status_code=400, detail="Missing X-GitHub-Delivery or X-GitHub-Event header")
+    if not request.headers.get("content-type", "").startswith("application/json"):
+        raise HTTPException(status_code=415, detail="Set the GitHub webhook's content type to application/json")
+
+    try:
+        body = json.loads(raw)
+        if not isinstance(body, dict):
+            raise ValueError("body is not a JSON object")
+        event = github.to_event(x_github_delivery, x_github_event, body)
+    except (ValueError, ValidationError) as exc:  # JSONDecodeError is a ValueError
+        raise HTTPException(status_code=400, detail=f"Invalid GitHub payload: {type(exc).__name__}") from exc
+
+    # SQLite calls block, so keep them off the event loop.
+    return await run_in_threadpool(_enqueue, event, request, response, settings)

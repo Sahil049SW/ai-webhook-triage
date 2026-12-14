@@ -9,7 +9,7 @@ from app.schemas import WebhookEvent
 from tests.helpers import VALID_TRIAGE_JSON, make_event
 
 LIVE = Settings(
-    webhook_secret="s", events_read_key="", mock_mode=False,
+    webhook_secret="s", events_read_key="", github_webhook_secret="", mock_mode=False,
     llm_base_url="https://llm.example/v1", llm_api_key="sk-test", llm_model="test-model",
     llm_timeout_seconds=5, alert_webhook_url="", database_path=":memory:",
 )
