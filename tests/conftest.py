@@ -12,7 +12,7 @@ def db_path(tmp_path):
 
 
 @pytest.fixture
-def client(monkeypatch, db_path):
+def app_env(monkeypatch, db_path):
     # Set everything explicitly so a developer's local .env can't change test results.
     env = {
         "WEBHOOK_SECRET": SECRET,
@@ -27,7 +27,11 @@ def client(monkeypatch, db_path):
     }
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    with TestClient(fastapi_app) as c:  # context manager runs the lifespan (DB init)
+
+
+@pytest.fixture
+def client(app_env):
+    with TestClient(fastapi_app) as c:  # context manager runs the lifespan (DB init, worker)
         yield c
 
 

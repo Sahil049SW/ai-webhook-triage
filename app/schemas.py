@@ -27,6 +27,7 @@ class EventRecord(BaseModel):
     source: str
     event_type: str
     status: str
+    attempts: int
     classifier: ClassifierUsed | None
     alert_status: str | None
     triage: Triage | None
@@ -47,6 +48,7 @@ class WebhookResponse(BaseModel):
     event_id: int
     duplicate: bool
     status: str
+    status_url: str
     classifier: ClassifierUsed | None = None
     alert_status: str | None = None
     triage: Triage | None = None

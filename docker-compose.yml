@@ -9,6 +9,7 @@ services:
     volumes:
       - triage-data:/app/data
     restart: unless-stopped
+    stop_grace_period: 20s  # lets an in-flight LLM call finish on shutdown
 
 volumes:
   triage-data:

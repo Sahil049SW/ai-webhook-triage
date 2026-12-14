@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS events (
     source           TEXT NOT NULL,
     event_type       TEXT NOT NULL,
     raw_payload      TEXT NOT NULL,
-    status           TEXT NOT NULL,          -- received | processed | failed
+    status           TEXT NOT NULL,          -- received | processing | processed | failed
+    attempts         INTEGER NOT NULL DEFAULT 0,
     category         TEXT,
     priority         TEXT,
     summary          TEXT,
@@ -23,6 +24,7 @@ CREATE TABLE IF NOT EXISTS events (
     received_at      TEXT NOT NULL,
     processed_at     TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_events_status ON events (status, id);
 """
 
 
@@ -40,6 +42,9 @@ def init_db(path: str) -> None:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     with closing(connect(path)) as conn, conn:
         conn.execute("PRAGMA journal_mode=WAL")
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(events)")}
+        if columns and "attempts" not in columns:  # database created before Phase 3
+            conn.execute("ALTER TABLE events ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
         conn.executescript(SCHEMA)
 
 
@@ -65,16 +70,50 @@ def insert_if_new(path: str, event: WebhookEvent) -> tuple[int, bool]:
 
 
 def reclaim_failed(path: str, event_id: int) -> bool:
-    """Let a retried delivery reprocess an event whose first attempt failed.
+    """Requeue a failed event when the sender delivers it again.
 
+    An explicit resend is a deliberate new try, so the attempt count starts over.
     Atomic: only one concurrent retry can flip failed -> received.
     """
     with closing(connect(path)) as conn, conn:
         cur = conn.execute(
-            "UPDATE events SET status = 'received', error = NULL WHERE id = ? AND status = 'failed'",
+            """UPDATE events SET status = 'received', error = NULL, attempts = 0
+               WHERE id = ? AND status = 'failed'""",
             (event_id,),
         )
         return cur.rowcount == 1
+
+
+def reset_orphaned(path: str) -> int:
+    """At startup, requeue events left in 'processing' by a process that died mid-triage."""
+    with closing(connect(path)) as conn, conn:
+        return conn.execute("UPDATE events SET status = 'received' WHERE status = 'processing'").rowcount
+
+
+def claim_next(path: str, max_attempts: int) -> sqlite3.Row | None:
+    """Move the oldest 'received' event to 'processing' and return it, or None if the queue is empty.
+
+    Events that already used max_attempts are marked 'failed' instead, so a payload that
+    crashes the process can't loop forever. Only one worker thread calls this.
+    """
+    with closing(connect(path)) as conn, conn:
+        while True:
+            row = conn.execute(
+                "SELECT id, attempts FROM events WHERE status = 'received' ORDER BY id LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            if row["attempts"] >= max_attempts:
+                conn.execute(
+                    "UPDATE events SET status = 'failed', error = ?, processed_at = ? WHERE id = ?",
+                    (f"gave up after {row['attempts']} attempts", _now(), row["id"]),
+                )
+                continue
+            conn.execute(
+                "UPDATE events SET status = 'processing', attempts = attempts + 1 WHERE id = ?",
+                (row["id"],),
+            )
+            return conn.execute("SELECT * FROM events WHERE id = ?", (row["id"],)).fetchone()
 
 
 def mark_processed(path: str, event_id: int, triage: Triage, classifier: str, alert_status: str) -> None:
@@ -88,12 +127,18 @@ def mark_processed(path: str, event_id: int, triage: Triage, classifier: str, al
         )
 
 
-def mark_failed(path: str, event_id: int, error: str) -> None:
+def mark_attempt_failed(path: str, event_id: int, error: str, max_attempts: int) -> str:
+    """Requeue after a processing error, or mark 'failed' once attempts run out. Returns the new status."""
     with closing(connect(path)) as conn, conn:
         conn.execute(
-            "UPDATE events SET status = 'failed', error = ?, processed_at = ? WHERE id = ?",
-            (error[:1000], _now(), event_id),
+            """UPDATE events
+               SET status = CASE WHEN attempts >= ? THEN 'failed' ELSE 'received' END,
+                   error = ?,
+                   processed_at = CASE WHEN attempts >= ? THEN ? ELSE processed_at END
+               WHERE id = ?""",
+            (max_attempts, error[:1000], max_attempts, _now(), event_id),
         )
+        return conn.execute("SELECT status FROM events WHERE id = ?", (event_id,)).fetchone()["status"]
 
 
 def get_event(path: str, event_id: int) -> sqlite3.Row | None:

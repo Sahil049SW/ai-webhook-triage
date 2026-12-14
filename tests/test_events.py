@@ -3,7 +3,7 @@ import sqlite3
 import pytest
 
 import app.main
-from tests.helpers import HEADERS, make_event
+from tests.helpers import HEADERS, make_event, post_and_wait
 
 
 def test_health_ok(client):
@@ -24,8 +24,7 @@ def test_health_reports_database_failure(client, monkeypatch):
 
 
 def post_events(client, n):
-    for i in range(n):
-        assert client.post("/webhook", json=make_event(f"evt-{i}"), headers=HEADERS).status_code == 200
+    return [post_and_wait(client, make_event(f"evt-{i}")) for i in range(n)]
 
 
 def test_events_newest_first_with_pagination(client):
@@ -68,6 +67,32 @@ def test_events_rejects_unauthorised_reads(client, headers):
 def test_read_key_cannot_post_webhooks(client, monkeypatch):
     monkeypatch.setenv("EVENTS_READ_KEY", "reader")
     assert client.post("/webhook", json=make_event(), headers={"X-Read-Key": "reader"}).status_code == 401
+
+
+def test_get_single_event(client):
+    [created] = post_events(client, 1)
+
+    resp = client.get(f"/events/{created['id']}", headers=HEADERS)
+
+    assert resp.status_code == 200
+    assert resp.json() == created
+    assert resp.json()["triage"]["category"] == "payment"
+
+
+def test_get_unknown_event_is_404(client):
+    assert client.get("/events/999", headers=HEADERS).status_code == 404
+
+
+def test_get_single_event_requires_auth(client):
+    [created] = post_events(client, 1)
+    assert client.get(f"/events/{created['id']}").status_code == 401
+
+
+def test_health_reports_stopped_worker(client):
+    client.app.state.worker.stop(timeout=5)
+    resp = client.get("/health")
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "worker stopped"
 
 
 @pytest.mark.parametrize("params", [{"limit": 0}, {"limit": 101}, {"offset": -1}])
