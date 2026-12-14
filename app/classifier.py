@@ -1,0 +1,131 @@
+import json
+import logging
+import re
+
+import httpx
+
+from app.config import Settings
+from app.schemas import ClassifierUsed, Triage, WebhookEvent
+
+log = logging.getLogger(__name__)
+
+MAX_PROMPT_CHARS = 4000
+
+# Checked in order; the first rule with a matching keyword wins.
+RULES = [
+    {
+        "category": "security",
+        "keywords": {"unauthorized", "breach", "suspicious", "fraud", "intrusion", "compromised", "leaked", "brute"},
+        "priority": "critical",
+        "action": "Review access logs, revoke affected sessions or keys, and confirm whether data was exposed.",
+    },
+    {
+        "category": "payment",
+        "keywords": {"payment", "invoice", "charge", "refund", "subscription", "dispute", "chargeback", "billing"},
+        "priority": "medium",
+        "escalate_on": {"failed", "declined", "dispute", "chargeback", "overdue"},
+        "action": "Check the payment record in the billing dashboard and contact the customer if it failed.",
+    },
+    {
+        "category": "incident",
+        "keywords": {"error", "exception", "outage", "down", "crash", "failed", "failure", "timeout",
+                     "unavailable", "500", "502", "503"},
+        "priority": "high",
+        "escalate_on": {"outage", "down", "crash", "unavailable"},
+        "action": "Check service logs and error tracking for the failing component; page on-call if it repeats.",
+    },
+    {
+        "category": "deployment",
+        "keywords": {"deploy", "deployment", "deployed", "release", "build", "rollback", "pipeline"},
+        "priority": "low",
+        "action": "Confirm the deployment finished and watch error rates for the next hour.",
+    },
+    {
+        "category": "customer_support",
+        "keywords": {"ticket", "complaint", "support", "help", "cancel", "bug", "feedback", "question"},
+        "priority": "medium",
+        "action": "Reply to the customer and link the ticket to any related incident.",
+    },
+]
+
+ESCALATE = {"low": "medium", "medium": "high", "high": "critical", "critical": "critical"}
+
+SYSTEM_PROMPT = """You triage webhook events for an engineering team.
+Reply with only a JSON object with exactly these keys:
+  "category": one of "security", "payment", "incident", "deployment", "customer_support", "other"
+  "priority": one of "critical", "high", "medium", "low"
+  "summary": one sentence describing what happened (max 300 chars)
+  "suggested_action": one sentence telling the on-call engineer what to do next (max 300 chars)"""
+
+
+def _tokens(event: WebhookEvent) -> set[str]:
+    text = f"{event.event_type} {json.dumps(event.payload, default=str)}".lower()
+    return set(re.findall(r"[a-z0-9]+", text))
+
+
+def _headline(event: WebhookEvent) -> str:
+    for key in ("message", "title", "description", "error"):
+        value = event.payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:200]
+    return ""
+
+
+def rule_based_classify(event: WebhookEvent) -> Triage:
+    """Deterministic keyword classifier: used in MOCK_MODE and as the LLM fallback."""
+    tokens = _tokens(event)
+    for rule in RULES:
+        if tokens & rule["keywords"]:
+            category, priority, action = rule["category"], rule["priority"], rule["action"]
+            if tokens & rule.get("escalate_on", set()):
+                priority = ESCALATE[priority]
+            break
+    else:
+        category, priority, action = "other", "low", "Review manually; no triage rule matched this event."
+
+    summary = f"{category} event '{event.event_type}' from {event.source}"
+    if headline := _headline(event):
+        summary += f": {headline}"
+    return Triage(category=category, priority=priority, summary=summary, suggested_action=action)
+
+
+def _post_chat(settings: Settings, messages: list[dict]) -> str:
+    """Call an OpenAI-compatible /chat/completions endpoint (OpenAI, Gemini, Ollama...)."""
+    headers = {"Authorization": f"Bearer {settings.llm_api_key}"} if settings.llm_api_key else {}
+    body = {
+        "model": settings.llm_model,
+        "messages": messages,
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+    }
+    with httpx.Client(timeout=settings.llm_timeout_seconds) as client:
+        resp = client.post(f"{settings.llm_base_url}/chat/completions", json=body, headers=headers)
+        resp.raise_for_status()
+        return resp.json()["choices"][0]["message"]["content"]
+
+
+def _parse_triage(content: str) -> Triage:
+    content = content.strip()
+    if content.startswith("```"):  # some models wrap JSON in a code fence anyway
+        content = content.strip("`").removeprefix("json").strip()
+    return Triage.model_validate_json(content)
+
+
+def llm_classify(event: WebhookEvent, settings: Settings) -> Triage:
+    event_json = event.model_dump_json()[:MAX_PROMPT_CHARS]
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": event_json},
+    ]
+    return _parse_triage(_post_chat(settings, messages))
+
+
+def classify(event: WebhookEvent, settings: Settings) -> tuple[Triage, ClassifierUsed]:
+    if settings.mock_mode:
+        return rule_based_classify(event), "mock"
+    try:
+        return llm_classify(event, settings), "llm"
+    except Exception as exc:  # timeout, HTTP error, bad JSON, invalid fields: all fall back
+        log.warning("LLM classification failed (%s: %s); using rule-based fallback",
+                    type(exc).__name__, exc)
+        return rule_based_classify(event), "fallback"
