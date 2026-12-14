@@ -312,7 +312,18 @@ Run the same `curl` again and you get `200` with `"duplicate": true`. Change one
 }
 ```
 
-**Connecting a real repository:** Settings > Webhooks > Add webhook. Set the payload URL to `https://your-host/webhook/github`, the content type to `application/json` (the form-encoded option gets `415`), and the secret to your `GITHUB_WEBHOOK_SECRET`, then pick the events you want. GitHub needs a public URL, so use a tunnel for local testing. The `ping` GitHub sends when you save gets `200` and isn't stored.
+**Connecting a real repository:** Settings > Webhooks > Add webhook. Set the payload URL to `https://your-host/webhook/github`, the content type to `application/json` (the form-encoded option gets `415`), and the secret to your `GITHUB_WEBHOOK_SECRET`, then pick the events you want. GitHub needs a public URL, so use a tunnel for local testing (for example `cloudflared tunnel --url http://localhost:8000`, which needs no account). The `ping` GitHub sends when you save gets `200` and isn't stored.
+
+**Checked against real GitHub (2026-12-14):** a webhook on this repository, pointed through a cloudflared quick tunnel at the Docker container with a live Gemini classifier. GitHub's delivery log and the service's own records showed:
+
+| Delivery | Response | Result |
+|---|---|---|
+| `ping` (sent when the webhook was saved) | `200` | Not stored |
+| `push` (GitHub's "test" of the latest push) | `202` | Stored once with `X-GitHub-Delivery` as its key; triaged by `"llm"` as deployment / low |
+| The same `push`, sent again with GitHub's **Redeliver** button | `200` | GitHub reused the original delivery id, so it was treated as a duplicate: still one row, `attempts: 1`, no second LLM call |
+| A forged `X-Hub-Signature-256`, and a missing one, sent to the public URL | `401` | Not stored |
+
+Only `push` and `ping` were tried live. Other event types are covered by the signed-request tests.
 
 **What's stored:** the payload is a reduced copy of GitHub's. Real GitHub payloads are mostly API URL boilerplate (a repository object alone is several KB), which would push the useful parts out of the LLM prompt and mislead the keyword rules (`subscription_url` contains the payment keyword "subscription"). So URLs, node ids and emails are dropped, users and repositories are reduced to their names, and long lists and strings are cut. The repository name goes into `source`. The original body isn't kept.
 
@@ -403,7 +414,7 @@ All settings are environment variables. See `.env.example`.
 - **One event at a time.** A single worker thread processes events in order, about 40 a minute at Gemini's ~1.4s per call. That's fine for alert-level traffic. For more, run several worker threads, each claiming rows atomically.
 - **Alerts are at-least-once.** If the process dies after the Slack/Discord alert is sent but before the result is saved, recovery triages the event again and alerts again. Exactly-once would need the alert itself recorded before sending.
 - **Only GitHub has a native adapter.** Everything else uses the shared-secret header and the envelope above. A Stripe adapter would verify `Stripe-Signature` (including its timestamp check) and map the event id to `idempotency_key`.
-- **The GitHub adapter is tested with signed requests built to GitHub's documented format, not yet against GitHub itself.** It keeps a reduced copy of each payload, not the original body.
+- **The GitHub adapter has been run against real GitHub only for `push` and `ping` deliveries** ([details](#7-receive-a-github-webhook)). Other event types are tested with signed requests built to GitHub's documented format. It keeps a reduced copy of each payload, not the original body.
 - **SQLite means a single instance.** The worker assumes it's the only one; at startup it requeues every `processing` row. Don't run uvicorn with `--workers` above 1: each process would start its own worker and requeue the others' in-flight events. Running more than one replica needs Postgres and per-worker leases.
 - **There's no request size limit.** Put a reverse proxy in front with a body size limit before exposing it publicly.
 
