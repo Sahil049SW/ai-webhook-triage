@@ -1,4 +1,6 @@
 import logging
+import re
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -7,13 +9,50 @@ from app.schemas import Triage, WebhookEvent
 
 log = logging.getLogger(__name__)
 
+MENTION_RE = re.compile(r"<!(?:channel|here|everyone)>|<@[^>]*>|@(?:everyone|here)\b", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_CRED_RE = re.compile(r"\b(bearer|token|api[_-]?key|secret|password)\b(\s*[:=]\s*|\s+)\S+", re.IGNORECASE)
+
+
+def describe_exception(exc: Exception) -> str:
+    parts = [type(exc).__name__]
+    try:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    except Exception:
+        status = None
+    if status is not None:
+        parts.append(f"HTTP {status}")
+    try:
+        url = getattr(getattr(exc, "request", None), "url", None)
+    except Exception:
+        url = None
+    if url is not None:
+        try:
+            parsed = urlsplit(str(url))
+            if parsed.scheme and parsed.hostname:
+                parts.append(f"{parsed.scheme}://{parsed.hostname}")
+        except ValueError:
+            pass
+    return " ".join(parts)
+
+
+def sanitize_error(text: str) -> str:
+    text = _URL_RE.sub("<url>", text)
+    text = _CRED_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}<redacted>", text)
+    return text[:1000]
+
+
+def _neutralize_mentions(text: str) -> str:
+    return MENTION_RE.sub("[mention]", text)
+
 
 def format_alert(event: WebhookEvent, triage: Triage) -> str:
-    return (
+    text = (
         f"[{triage.priority.upper()}] {triage.category} | {event.source}/{event.event_type}\n"
         f"{triage.summary}\n"
         f"Action: {triage.suggested_action}"
     )
+    return _neutralize_mentions(text)
 
 
 def notify(event: WebhookEvent, triage: Triage, settings: Settings) -> str:
@@ -33,6 +72,6 @@ def notify(event: WebhookEvent, triage: Triage, settings: Settings) -> str:
     try:
         httpx.post(url, json=body, timeout=5).raise_for_status()
         return "sent"
-    except httpx.HTTPError as exc:
-        log.warning("Alert delivery failed (%s: %s)", type(exc).__name__, exc)
+    except Exception as exc:
+        log.warning("Alert delivery failed (%s)", describe_exception(exc))
         return "failed"

@@ -58,13 +58,14 @@ The worker is one thread inside the API process, not a separate service. It's wo
 
 ## Quickstart
 
-The default `.env` runs in mock mode, with no API key and no network calls.
+The default `.env` runs in mock mode, with no API key and no network calls. Set a real `WEBHOOK_SECRET`; placeholder values are rejected at startup.
 
 **Local (Python 3.12)**
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 cp .env.example .env
+sed -i.bak "s/^WEBHOOK_SECRET=.*/WEBHOOK_SECRET=$(openssl rand -hex 24)/" .env
 .venv/bin/uvicorn app.main:app --reload
 ```
 
@@ -72,20 +73,21 @@ cp .env.example .env
 
 ```bash
 cp .env.example .env
+sed -i.bak "s/^WEBHOOK_SECRET=.*/WEBHOOK_SECRET=$(openssl rand -hex 24)/" .env
 docker compose up --build
 ```
 
-Both serve on `http://localhost:8000`. In Docker, the database lives in the `triage-data` volume and survives restarts. Change `WEBHOOK_SECRET` in `.env` before exposing the service anywhere.
+Both serve on `http://localhost:8000`. In Docker, the database lives in the `triage-data` volume and survives restarts. The server refuses to start with an empty or known placeholder `WEBHOOK_SECRET`.
 
 ## Try it
 
-The examples use the default secret, `change-me`. The responses shown are real output from this service. Each event takes two calls: `POST /webhook` queues it and returns `202`, and `GET /events/{id}` shows the result once the worker is done, usually within milliseconds in mock mode and about 1–2 seconds with a real LLM.
+The examples read `$WEBHOOK_SECRET` from your shell. Export the secret you generated in `.env` first (`export WEBHOOK_SECRET=...`). The responses shown are real output from this service. Each event takes two calls: `POST /webhook` queues it and returns `202`, and `GET /events/{id}` shows the result once the worker is done, usually within milliseconds in mock mode and about 1–2 seconds with a real LLM.
 
 ### 1. Triage an event (`classifier: "mock"`)
 
 ```bash
 curl -s -X POST localhost:8000/webhook \
-  -H 'X-Webhook-Secret: change-me' -H 'Content-Type: application/json' \
+  -H "X-Webhook-Secret: $WEBHOOK_SECRET" -H 'Content-Type: application/json' \
   -d '{"idempotency_key": "evt_1QxStripe001", "source": "stripe", "event_type": "invoice.payment_failed",
        "payload": {"customer": "cus_Nf3k", "amount_due": 4900, "message": "Card declined for invoice INV-1042"}}'
 ```
@@ -99,7 +101,7 @@ curl -s -X POST localhost:8000/webhook \
 Fetch the result:
 
 ```bash
-curl -s localhost:8000/events/1 -H 'X-Webhook-Secret: change-me'
+curl -s localhost:8000/events/1 -H "X-Webhook-Secret: $WEBHOOK_SECRET"
 ```
 
 ```json
@@ -153,12 +155,12 @@ MOCK_MODE=false LLM_BASE_URL=http://127.0.0.1:9/v1 .venv/bin/uvicorn app.main:ap
 
 ```bash
 curl -s -X POST localhost:8000/webhook \
-  -H 'X-Webhook-Secret: change-me' -H 'Content-Type: application/json' \
+  -H "X-Webhook-Secret: $WEBHOOK_SECRET" -H 'Content-Type: application/json' \
   -d '{"idempotency_key": "dd-alert-77812", "source": "datadog", "event_type": "monitor.triggered",
        "payload": {"title": "api-gateway p99 latency > 2s, 503 errors rising", "env": "prod"}}'
 ```
 
-`202` with `"event_id": 2`. Then `curl -s localhost:8000/events/2 -H 'X-Webhook-Secret: change-me'` (trimmed):
+`202` with `"event_id": 2`. Then `curl -s localhost:8000/events/2 -H "X-Webhook-Secret: $WEBHOOK_SECRET"` (trimmed):
 
 ```json
 {
@@ -203,7 +205,7 @@ Send example 3's event again with a new `idempotency_key`:
 
 ```bash
 curl -s -X POST localhost:8000/webhook \
-  -H 'X-Webhook-Secret: change-me' -H 'Content-Type: application/json' \
+  -H "X-Webhook-Secret: $WEBHOOK_SECRET" -H 'Content-Type: application/json' \
   -d '{"idempotency_key": "dd-alert-77813", "source": "datadog", "event_type": "monitor.triggered",
        "payload": {"title": "api-gateway p99 latency > 2s, 503 errors rising", "env": "prod"}}'
 ```
@@ -232,7 +234,7 @@ Compare it with example 3. The rules said `high`, but the model weighed the prod
 ### 5. Read the audit trail
 
 ```bash
-curl -s 'localhost:8000/events?limit=20&offset=0' -H 'X-Webhook-Secret: change-me'
+curl -s 'localhost:8000/events?limit=20&offset=0' -H "X-Webhook-Secret: $WEBHOOK_SECRET"
 ```
 
 Returns events newest first, with `total`, `limit` and `offset`. Each item has the same fields as `GET /events/{id}`: the original payload, status, attempts, triage, classifier, alert status, any error, and received/processed timestamps.
@@ -260,7 +262,7 @@ INFO app.worker: Event 5 processed: deployment/high via llm, alert skipped
 
 ### 7. Receive a GitHub webhook
 
-`POST /webhook/github` takes GitHub's own request format. It verifies the `X-Hub-Signature-256` signature (HMAC-SHA256 of the raw body), uses `X-GitHub-Delivery` as the `idempotency_key` and `X-GitHub-Event` as the `event_type`, and queues the event like any other. Set `GITHUB_WEBHOOK_SECRET` in `.env` first; without it this endpoint returns `404`.
+`POST /webhook/github` takes GitHub's own request format. It verifies the `X-Hub-Signature-256` signature (HMAC-SHA256 of the raw body), uses `X-GitHub-Delivery` as the `idempotency_key` and `X-GitHub-Event` as the `event_type`, and queues the event like any other. It also stores a SHA-256 hash of the authenticated raw body and deduplicates replays by that hash, so resending the same signed body with a different `X-GitHub-Delivery` header is still treated as a duplicate. Set `GITHUB_WEBHOOK_SECRET` in `.env` first; without it this endpoint returns `404`.
 
 Sign and send a delivery the way GitHub does:
 
@@ -375,7 +377,7 @@ All settings are environment variables. See `.env.example`.
 
 | Variable | Default | Notes |
 |---|---|---|
-| `WEBHOOK_SECRET` | (none) | Required. The server will not start without it. |
+| `WEBHOOK_SECRET` | (none) | Required. The server will not start without it or with a known placeholder such as `change-me`. |
 | `EVENTS_READ_KEY` | empty | Optional read-only key for `GET /events`. |
 | `GITHUB_WEBHOOK_SECRET` | empty | The secret set on the GitHub webhook. Empty disables `POST /webhook/github`. |
 | `MOCK_MODE` | `true` | `true`: rule-based triage, alerts only logged. `false`: LLM and real alerts. |
@@ -402,7 +404,7 @@ All settings are environment variables. See `.env.example`.
 .venv/bin/pytest
 ```
 
-64 tests make no network calls. They run the real background worker and poll `GET /events/{id}` the way a client would. The LLM tests replace only the network layer of the HTTP client, so request building, error handling and parsing all run for real. They cover:
+92 tests make no network calls. They run the real background worker and poll `GET /events/{id}` the way a client would. The LLM tests replace only the network layer of the HTTP client, so request building, error handling and parsing all run for real. They cover:
 
 - the `202` then poll flow, duplicates (while queued and after processing), and wrong or missing secrets
 - worker retries, giving up after 3 attempts, and a resend requeuing a failed event
@@ -418,7 +420,7 @@ All settings are environment variables. See `.env.example`.
 - **Only GitHub has a native adapter.** Everything else uses the shared-secret header and the envelope above. A Stripe adapter would verify `Stripe-Signature` (including its timestamp check) and map the event id to `idempotency_key`.
 - **The GitHub adapter has been run against real GitHub only for `push` and `ping` deliveries** ([details](#7-receive-a-github-webhook)). Other event types are tested with signed requests built to GitHub's documented format. It keeps a reduced copy of each payload, not the original body.
 - **SQLite means a single instance.** The worker assumes it's the only one; at startup it requeues every `processing` row. Don't run uvicorn with `--workers` above 1: each process would start its own worker and requeue the others' in-flight events. Running more than one replica needs Postgres and per-worker leases.
-- **There's no request size limit.** Put a reverse proxy in front with a body size limit before exposing it publicly.
+- **Request bodies are capped at 1 MiB.** Larger POST bodies get `413` with `{"detail": "Request body too large"}` before parsing.
 
 ## Layout
 

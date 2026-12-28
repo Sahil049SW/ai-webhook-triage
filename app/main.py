@@ -3,6 +3,7 @@ import json
 import logging
 import sqlite3
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -15,9 +16,71 @@ from app.schemas import EventPage, EventRecord, Triage, WebhookEvent, WebhookRes
 from app.worker import Worker
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 log = logging.getLogger("app")
 
 SHUTDOWN_GRACE_SECONDS = 15  # let an in-flight LLM call finish; docker-compose allows 20s
+MAX_BODY_BYTES = 1024 * 1024
+INSECURE_SECRETS = {"change-me", "changeme", "secret", "replace-me"}
+
+
+class BodySizeLimitMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("method") != "POST":
+            await self.app(scope, receive, send)
+            return
+        content_length = dict(scope.get("headers", [])).get(b"content-length")
+        if content_length is not None:
+            try:
+                if int(content_length) > MAX_BODY_BYTES:
+                    await self._too_large(scope, receive, send)
+                    return
+            except ValueError:
+                pass
+        chunks = []
+        received = 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body = message.get("body", b"")
+            received += len(body)
+            if received > MAX_BODY_BYTES:
+                await self._too_large(scope, receive, send)
+                return
+            chunks.append(body)
+            if not message.get("more_body", False):
+                break
+        body = b"".join(chunks)
+        replayed = False
+
+        async def replay_receive():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+    async def _too_large(self, scope, receive, send):
+        await JSONResponse(status_code=413, content={"detail": "Request body too large"})(scope, receive, send)
+
+
+def _validate_url(name: str, value: str) -> None:
+    try:
+        parsed = urlsplit(value)
+        _ = parsed.port
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a valid http(s) URL") from exc
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or any(ch.isspace() for ch in parsed.hostname)):
+        raise RuntimeError(f"{name} must be an http(s) URL with a hostname and no embedded credentials")
 
 
 @asynccontextmanager
@@ -25,6 +88,11 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     if not settings.webhook_secret:
         raise RuntimeError("WEBHOOK_SECRET is not set; refusing to start")
+    if settings.webhook_secret.strip().lower() in INSECURE_SECRETS:
+        raise RuntimeError("WEBHOOK_SECRET is a known placeholder; refusing to start")
+    for name, url in (("LLM_BASE_URL", settings.llm_base_url), ("ALERT_WEBHOOK_URL", settings.alert_webhook_url)):
+        if url:
+            _validate_url(name, url)
     if not settings.mock_mode and not (settings.llm_base_url and settings.llm_model):
         raise RuntimeError("MOCK_MODE=false needs LLM_BASE_URL and LLM_MODEL; refusing to start")
     db.init_db(settings.database_path)
@@ -36,6 +104,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="ai-webhook-triage", lifespan=lifespan)
+app.add_middleware(BodySizeLimitMiddleware)
 
 
 def _key_matches(provided: str | None, expected: str) -> bool:
@@ -108,10 +177,11 @@ def get_event(event_id: int, settings: Settings = Depends(get_settings)) -> Even
     return _record(row)
 
 
-def _enqueue(event: WebhookEvent, request: Request, response: Response, settings: Settings) -> WebhookResponse:
+def _enqueue(event: WebhookEvent, request: Request, response: Response, settings: Settings,
+             body_digest: str | None = None) -> WebhookResponse:
     """Store the event and wake the worker. Shared by every webhook endpoint."""
     path = settings.database_path
-    event_id, is_new = db.insert_if_new(path, event)
+    event_id, is_new = db.insert_if_new(path, event, body_digest)
 
     # New events, and resends of failed ones, are queued for the worker.
     if is_new or db.reclaim_failed(path, event_id):
@@ -177,8 +247,8 @@ async def receive_github(
         if not isinstance(body, dict):
             raise ValueError("body is not a JSON object")
         event = github.to_event(x_github_delivery, x_github_event, body)
-    except (ValueError, ValidationError) as exc:  # JSONDecodeError is a ValueError
+    except (ValueError, ValidationError, RecursionError) as exc:  # JSONDecodeError is a ValueError
         raise HTTPException(status_code=400, detail=f"Invalid GitHub payload: {type(exc).__name__}") from exc
 
     # SQLite calls block, so keep them off the event loop.
-    return await run_in_threadpool(_enqueue, event, request, response, settings)
+    return await run_in_threadpool(_enqueue, event, request, response, settings, github.body_digest(raw))

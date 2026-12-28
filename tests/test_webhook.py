@@ -1,11 +1,17 @@
 import json
+import logging
+import sqlite3
 import threading
+from contextlib import closing
 
 import httpx
 import pytest
 
 import app.classifier
 import app.worker
+from app import db
+from app.main import MAX_BODY_BYTES
+from app.schemas import WebhookEvent
 from tests.helpers import (HEADERS, VALID_TRIAGE_JSON, count_classify_calls, make_event,
                            post_and_wait, rows, wait_for)
 
@@ -69,6 +75,29 @@ def test_missing_idempotency_key_is_rejected(client):
     assert client.post("/webhook", json=event, headers=HEADERS).status_code == 422
 
 
+@pytest.mark.parametrize("path", ["/webhook", "/webhook/github"])
+def test_oversized_body_returns_413(client, db_path, path):
+    resp = client.post(
+        path,
+        content=b"x" * (MAX_BODY_BYTES + 1),
+        headers={**HEADERS, "Content-Type": "application/json"},
+    )
+    assert resp.status_code == 413
+    assert resp.json() == {"detail": "Request body too large"}
+    assert rows(db_path) == []
+
+
+def test_streamed_oversized_body_returns_413(client, db_path):
+    def chunks():
+        yield b"x" * (MAX_BODY_BYTES - 10)
+        yield b"x" * 20
+
+    resp = client.post("/webhook", content=chunks(),
+                       headers={**HEADERS, "Content-Type": "application/json"})
+    assert resp.status_code == 413
+    assert rows(db_path) == []
+
+
 def _raise_timeout(*args, **kwargs):
     raise httpx.ReadTimeout("timed out")
 
@@ -116,8 +145,43 @@ def test_processing_error_is_retried_by_the_worker(client, monkeypatch):
     record = post_and_wait(client, make_event())
 
     assert record["status"] == "processed"
+    assert record["error"] is None
     assert record["attempts"] == 2
     assert len(calls) == 2
+
+
+def test_worker_error_redacts_secret_url(client, monkeypatch, caplog):
+    def fail(*args):
+        raise RuntimeError("POST failed for https://hooks.slack.com/services/T000/B000/SECRET")
+
+    monkeypatch.setattr(app.worker, "classify", fail)
+    with caplog.at_level(logging.INFO):
+        record = post_and_wait(client, make_event("redact-error"))
+
+    assert record["status"] == "failed"
+    assert record["error"] == "RuntimeError: POST failed for <url>"
+    assert "SECRET" not in caplog.text
+
+
+def test_reclaim_failed_clears_stale_audit_fields(db_path):
+    db.init_db(db_path)
+    event_id, is_new = db.insert_if_new(db_path, WebhookEvent(**make_event("reclaim-stale")))
+    assert is_new
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            """UPDATE events SET status = 'failed', error = 'old error',
+               processed_at = '2026-01-01T00:00:00+00:00', category = 'payment',
+               priority = 'high', summary = 'old summary', suggested_action = 'old action',
+               classifier = 'llm', alert_status = 'sent' WHERE id = ?""",
+            (event_id,),
+        )
+    assert db.reclaim_failed(db_path, event_id) is True
+    [row] = rows(db_path)
+    assert row["status"] == "received"
+    assert row["error"] is None
+    assert row["processed_at"] is None
+    for column in ("category", "priority", "summary", "suggested_action", "classifier", "alert_status"):
+        assert row[column] is None
 
 
 def test_event_fails_after_max_attempts_and_resend_requeues_it(client, monkeypatch):

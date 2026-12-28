@@ -9,7 +9,7 @@ import threading
 from app import db
 from app.classifier import classify
 from app.config import get_settings
-from app.notifier import notify
+from app.notifier import describe_exception, notify, sanitize_error
 from app.schemas import WebhookEvent
 
 log = logging.getLogger(__name__)
@@ -69,8 +69,10 @@ class Worker:
             alert_status = notify(event, triage, settings)
             db.mark_processed(path, event_id, triage, used, alert_status)
         except Exception as exc:
-            status = db.mark_attempt_failed(path, event_id, f"{type(exc).__name__}: {exc}", MAX_ATTEMPTS)
-            log.exception("Event %s attempt %s failed; now %s", event_id, row["attempts"], status)
+            error = sanitize_error(f"{type(exc).__name__}: {exc}")
+            status = db.mark_attempt_failed(path, event_id, error, MAX_ATTEMPTS)
+            log.error("Event %s attempt %s failed; now %s: %s",
+                      event_id, row["attempts"], status, describe_exception(exc))
             return True
 
         log.info("Event %s processed: %s/%s via %s, alert %s",

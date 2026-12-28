@@ -19,6 +19,11 @@ def signature_valid(secret: str, body: bytes, header: str | None) -> bool:
     return hmac.compare_digest(header.encode(), expected.encode())
 
 
+def body_digest(body: bytes) -> str:
+    """Stable deduplication key for a signed GitHub body."""
+    return "gh-sha256:" + hashlib.sha256(body).hexdigest()
+
+
 def _name_of(obj: dict) -> str | None:
     """Users and repositories appear as big nested objects; keep only their name."""
     for key in ("login", "full_name"):
@@ -44,6 +49,8 @@ def _shrink(value: Any, depth: int) -> Any:
             return name
         return _shrink_dict(value, depth) if depth < MAX_DEPTH else None
     if isinstance(value, list):
+        if depth >= MAX_DEPTH:
+            return None
         return [_shrink(item, depth + 1) for item in value[:MAX_ITEMS]]
     if isinstance(value, str):
         return value[:MAX_STRING]

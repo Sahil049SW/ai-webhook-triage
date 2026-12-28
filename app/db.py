@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS events (
     source           TEXT NOT NULL,
     event_type       TEXT NOT NULL,
     raw_payload      TEXT NOT NULL,
+    body_digest      TEXT,                   -- authenticated GitHub body digest (nullable for generic events)
     status           TEXT NOT NULL,          -- received | processing | processed | failed
     attempts         INTEGER NOT NULL DEFAULT 0,
     category         TEXT,
@@ -25,6 +26,7 @@ CREATE TABLE IF NOT EXISTS events (
     processed_at     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_status ON events (status, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_events_body_digest ON events (body_digest);
 """
 
 
@@ -45,27 +47,36 @@ def init_db(path: str) -> None:
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(events)")}
         if columns and "attempts" not in columns:  # database created before Phase 3
             conn.execute("ALTER TABLE events ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+        if columns and "body_digest" not in columns:
+            conn.execute("ALTER TABLE events ADD COLUMN body_digest TEXT")
         conn.executescript(SCHEMA)
 
 
-def insert_if_new(path: str, event: WebhookEvent) -> tuple[int, bool]:
+def insert_if_new(path: str, event: WebhookEvent, body_digest: str | None = None) -> tuple[int, bool]:
     """Record the event. Returns (event_id, is_new).
 
-    The UNIQUE constraint makes this the single point of deduplication, so two
-    concurrent deliveries of the same key cannot both be processed.
+    Unique constraints on idempotency_key and body_digest make this the single point of
+    deduplication, so concurrent or replayed deliveries cannot both be processed.
     """
     with closing(connect(path)) as conn, conn:
         cur = conn.execute(
-            """INSERT INTO events (idempotency_key, source, event_type, raw_payload, status, received_at)
-               VALUES (?, ?, ?, ?, 'received', ?)
-               ON CONFLICT(idempotency_key) DO NOTHING""",
-            (event.idempotency_key, event.source, event.event_type, event.model_dump_json(), _now()),
+            """INSERT INTO events (idempotency_key, body_digest, source, event_type, raw_payload, status, received_at)
+               VALUES (?, ?, ?, ?, ?, 'received', ?)
+               ON CONFLICT DO NOTHING""",
+            (event.idempotency_key, body_digest, event.source, event.event_type,
+             event.model_dump_json(), _now()),
         )
         if cur.rowcount == 1:
             return cur.lastrowid, True
-        row = conn.execute(
-            "SELECT id FROM events WHERE idempotency_key = ?", (event.idempotency_key,)
-        ).fetchone()
+        if body_digest is not None:
+            row = conn.execute(
+                "SELECT id FROM events WHERE idempotency_key = ? OR body_digest = ?",
+                (event.idempotency_key, body_digest),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT id FROM events WHERE idempotency_key = ?", (event.idempotency_key,)
+            ).fetchone()
         return row["id"], False
 
 
@@ -77,7 +88,10 @@ def reclaim_failed(path: str, event_id: int) -> bool:
     """
     with closing(connect(path)) as conn, conn:
         cur = conn.execute(
-            """UPDATE events SET status = 'received', error = NULL, attempts = 0
+            """UPDATE events
+               SET status = 'received', error = NULL, attempts = 0, processed_at = NULL,
+                   category = NULL, priority = NULL, summary = NULL, suggested_action = NULL,
+                   classifier = NULL, alert_status = NULL
                WHERE id = ? AND status = 'failed'""",
             (event_id,),
         )
@@ -120,7 +134,7 @@ def mark_processed(path: str, event_id: int, triage: Triage, classifier: str, al
     with closing(connect(path)) as conn, conn:
         conn.execute(
             """UPDATE events SET status = 'processed', category = ?, priority = ?, summary = ?,
-               suggested_action = ?, classifier = ?, alert_status = ?, processed_at = ?
+               suggested_action = ?, classifier = ?, alert_status = ?, error = NULL, processed_at = ?
                WHERE id = ?""",
             (triage.category, triage.priority, triage.summary, triage.suggested_action,
              classifier, alert_status, _now(), event_id),

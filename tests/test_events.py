@@ -1,8 +1,10 @@
 import sqlite3
 
 import pytest
+from fastapi.testclient import TestClient
 
 import app.main
+from app.main import app as fastapi_app
 from tests.helpers import HEADERS, make_event, post_and_wait
 
 
@@ -98,3 +100,23 @@ def test_health_reports_stopped_worker(client):
 @pytest.mark.parametrize("params", [{"limit": 0}, {"limit": 101}, {"offset": -1}])
 def test_events_validates_paging(client, params):
     assert client.get("/events", params=params, headers=HEADERS).status_code == 422
+
+
+@pytest.mark.parametrize("name,value", [
+    ("ALERT_WEBHOOK_URL", "ftp://hooks.example/x"),
+    ("ALERT_WEBHOOK_URL", "https://user:pass@hooks.example/x"),
+    ("LLM_BASE_URL", "http://"),
+])
+def test_startup_rejects_invalid_urls(app_env, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(RuntimeError):
+        with TestClient(fastapi_app):
+            pass
+
+
+@pytest.mark.parametrize("secret", ["change-me", "CHANGEME", "secret", "replace-me"])
+def test_startup_rejects_placeholder_webhook_secret(app_env, monkeypatch, secret):
+    monkeypatch.setenv("WEBHOOK_SECRET", secret)
+    with pytest.raises(RuntimeError):
+        with TestClient(fastapi_app):
+            pass

@@ -4,8 +4,9 @@ import urllib.parse
 import httpx
 import pytest
 
+import app.main
 from app.classifier import MAX_PROMPT_CHARS
-from app.github import to_event
+from app.github import MAX_DEPTH, to_event
 from app.schemas import WebhookEvent
 from tests.helpers import (GITHUB_SECRET, HEADERS, VALID_TRIAGE_JSON, count_classify_calls, github_headers,
                            make_event, post_github, push_with_commit, rows, sign, wait_for,
@@ -121,6 +122,18 @@ def test_duplicate_delivery_returns_200_without_reprocessing(client, db_path, mo
     assert len(rows(db_path)) == 1
 
 
+def test_replay_with_different_delivery_header_is_deduplicated(client, db_path):
+    first, raw = post_github(client, workflow_run_failure(), delivery="delivery-original")
+    second = client.post("/webhook/github", content=raw,
+                         headers=github_headers(raw, delivery="delivery-forged"))
+
+    assert first.status_code == 202
+    assert second.status_code == 200
+    assert second.json()["duplicate"] is True
+    assert second.json()["event_id"] == first.json()["event_id"]
+    assert len(rows(db_path)) == 1
+
+
 def test_endpoint_is_disabled_without_a_secret(client, monkeypatch, db_path):
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "")
 
@@ -174,4 +187,29 @@ def test_generic_endpoint_does_not_accept_github_signatures(client, db_path):
     resp = client.post("/webhook", content=raw, headers={"X-Hub-Signature-256": sign(raw),
                                                           "Content-Type": "application/json"})
     assert resp.status_code == 401
+    assert rows(db_path) == []
+
+
+def test_deeply_nested_list_is_shrunk_to_depth_limit():
+    value = "leaf"
+    for _ in range(MAX_DEPTH + 4):
+        value = [value]
+    event = to_event("d", "push", {"nested": value})
+    depth = 0
+    nested = event.payload["nested"]
+    while isinstance(nested, list):
+        depth += 1
+        nested = nested[0] if nested else None
+    assert depth < MAX_DEPTH
+
+
+def test_recursion_error_in_github_payload_is_400(client, db_path, monkeypatch):
+    def too_deep(*args, **kwargs):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(app.main.github, "to_event", too_deep)
+    raw = json.dumps({"nested": [0]}).encode()
+    resp = client.post("/webhook/github", content=raw, headers=github_headers(raw))
+    assert resp.status_code == 400
+    assert "RecursionError" in resp.json()["detail"]
     assert rows(db_path) == []
